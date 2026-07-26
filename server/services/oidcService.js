@@ -109,7 +109,7 @@ async function handleCallback(req) {
     logger.info('Handling OIDC callback');
     logger.debug('Callback query parameters received', {
         code: req.query.code ? '[PRESENT]' : '[MISSING]',
-        state: req.query.state
+        state: req.query.state ? '[PRESENT]' : '[MISSING]'
     });
 
     if (!req.session.codeVerifier) {
@@ -119,7 +119,9 @@ async function handleCallback(req) {
 
     try {
         // Use the authorizationCodeGrant function without client secret
-        const currentUrl = new URL(req.originalUrl, `http://${req.headers.host}`);
+        const currentUrl = new URL(process.env.OIDC_REDIRECT_URI);
+        const queryIndex = req.originalUrl.indexOf('?');
+        currentUrl.search = queryIndex === -1 ? '' : req.originalUrl.slice(queryIndex);
         logger.debug('Exchanging authorization code for tokens');
 
         const tokenSet = await authorizationCodeGrant(
