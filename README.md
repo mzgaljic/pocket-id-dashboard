@@ -58,6 +58,26 @@ Here are some screenshots of the Pocket ID Dashboard:
    </a>
 
 
+## Pocket ID compatibility
+
+This branch targets [Pocket ID v3](https://pocket-id.org/docs/setup/upgrade-to-v3). Read operations were tested with v3.3.0. For Pocket ID v2, stay on dashboard 1.1.3.
+
+Keep your existing OIDC client, callback URLs and dashboard database. Set `POCKET_ID_BASE_URL` to the issuer origin without a trailing slash or `/api`. The server uses a [Pocket ID API key](https://pocket-id.org/docs/api) with `clients:read` and `users:read`. Approving group changes also needs `users:write`. Keep the key in the server environment only.
+
+The dashboard uses the v3 admin API for clients, users and group membership. It fetches public logos without the API key. Disabled clients and the dashboard itself are excluded. A group-restricted client needs a matching membership even when its group list is empty. Set a client's launch URL to open a specific page. Otherwise the dashboard uses the origin of its first callback URL.
+
+### Test this branch before deploying
+
+Run these commands at the repository root with Node.js 20 or later and Docker.
+
+```sh
+npm ci
+npm test
+docker build -t pocket-id-dashboard:v3-test .
+```
+
+Use the local image in a test deployment with its own dashboard database and a registered callback URL. A feature branch push does not publish an image. Sign in with a test account and check app visibility, logos, launch links and the admin request list. The automated tests mock membership writes. For a live approval test, use a disposable account and group, then verify the account retained its previous memberships. Approval changes Pocket ID itself even with a separate dashboard database.
+
 ## Quick Start
 
 ### Prerequisites

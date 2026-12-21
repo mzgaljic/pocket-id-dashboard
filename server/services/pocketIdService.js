@@ -14,19 +14,12 @@ const cache = {
         data: null,
         timestamp: null
     },
-    // Add caches for user groups and accessible apps
-    userGroups: {}, // Will be keyed by userId
-    accessibleApps: {} // Will be keyed by a hash of the userGroups array
+    userGroups: {}
 };
 
-function hashArray(arr) {
-    return arr.sort().join('|');
-}
-
-// cache TTLs
-const CACHE_EXPIRY = 3600000; // 1 hour for clients
-const USER_GROUPS_CACHE_EXPIRY = 10000; // 10 seconds for user groups
-const ACCESSIBLE_APPS_CACHE_EXPIRY = 30000; // 30 seconds for accessible apps
+// Client records include access rules. Refresh them as often as the app list.
+const CACHE_EXPIRY = 30000;
+const USER_GROUPS_CACHE_EXPIRY = 10000;
 
 /**
  * Check if cache is valid
@@ -68,7 +61,7 @@ async function makeApiRequest(path, options = {}) {
         method: options.method || 'GET',
         headers: {
             Accept: 'application/json',
-            'X-API-KEY': API_KEY,
+            ...(path.startsWith('/admin/') ? { 'X-API-KEY': API_KEY } : {}),
             ...(options.headers || {})
         },
         signal: controller.signal
@@ -89,7 +82,7 @@ async function makeApiRequest(path, options = {}) {
             let errorMessage;
             try {
                 const errorJson = JSON.parse(responseText || '{}');
-                errorMessage = `Request failed with status code ${response.status}: ${JSON.stringify(errorJson)}`;
+                errorMessage = `Request failed with status code ${response.status}: ${errorJson.detail || errorJson.title || response.statusText}`;
             } catch (e) {
                 errorMessage = `Request failed with status code ${response.status}: ${responseText}`;
             }
@@ -140,16 +133,16 @@ async function makeApiRequest(path, options = {}) {
 async function listOIDCClients(options = {}) {
     try {
         // Check cache first
-        if (isCacheValid(cache.clients)) {
+        if (!Object.keys(options).length && isCacheValid(cache.clients)) {
             logger.debug('Using cached clients list');
             return cache.clients.data;
         }
 
         const params = {
-            page: options.page || 1,
-            limit: options.limit || 100, // Get more items per page
-            sort_column: options.sortColumn || 'name',
-            sort_direction: options.sortDirection || 'asc'
+            'pagination[page]': options.page || 1,
+            'pagination[limit]': options.limit || 100, // Get more items per page
+            'sort[column]': options.sortColumn || 'name',
+            'sort[direction]': options.sortDirection || 'asc'
         };
 
         if (options.search) {
@@ -157,13 +150,15 @@ async function listOIDCClients(options = {}) {
         }
 
         logger.info('Fetching fresh clients list from API');
-        const response = await makeApiRequest('/oidc/clients', { params });
-
-        // Update cache
-        cache.clients = {
-            data: response,
-            timestamp: Date.now()
-        };
+        const response = await makeApiRequest('/admin/clients', { params });
+        if (!Object.keys(options).length) {
+            // The dashboard needs the whole catalog, even when the server caps page size.
+            for (let page = 2; page <= response.pagination.totalPages; page++) {
+                const next = await makeApiRequest('/admin/clients', { params: { ...params, 'pagination[page]': page } });
+                response.data.push(...next.data);
+            }
+            cache.clients = { data: response, timestamp: Date.now() };
+        }
 
         logger.debug(`Retrieved ${response.data.length} clients from API`);
         return response;
@@ -182,7 +177,7 @@ async function getOIDCClient(clientId) {
     try {
         // Use a lower log level (verbose) for these frequent operations
         logger.verbose(`Fetching OIDC client details: ${clientId}`);
-        const response = await makeApiRequest(`/oidc/clients/${clientId}`);
+        const response = await makeApiRequest(`/admin/clients/${encodeURIComponent(clientId)}`);
         return response;
     } catch (error) {
         logger.error(`Error fetching OIDC client ${clientId}:`, error);
@@ -199,7 +194,7 @@ async function getOIDCClientLogo(clientId) {
     try {
         logger.debug('Fetching logo for OIDC client', {clientId});
         // For binary data, we'll get a Buffer back along with headers
-        const response = await makeApiRequest(`/oidc/clients/${clientId}/logo`, {
+        const response = await makeApiRequest(`/clients/${encodeURIComponent(clientId)}/logo`, {
             responseType: 'arraybuffer'
         });
 
@@ -222,7 +217,7 @@ function extractBaseUrl(url) {
     try {
         if (!url) return '#';
         const parsedUrl = new URL(url);
-        return `${parsedUrl.protocol}//${parsedUrl.host}`;
+        return ['https:', 'http:'].includes(parsedUrl.protocol) ? parsedUrl.origin : '#';
     } catch (error) {
         logger.error('Error parsing URL:', error, {url});
         return '#';
@@ -244,7 +239,7 @@ async function getUserGroups(userId) {
         }
 
         logger.info('Fetching groups for user', { userId });
-        const response = await makeApiRequest(`/users/${userId}/groups`);
+        const response = await makeApiRequest(`/admin/users/${encodeURIComponent(userId)}/groups`);
         logger.debug(`Retrieved ${response.length} groups for user`, { userId });
 
         // Cache the result
@@ -295,7 +290,8 @@ async function updateUserGroups(userId, groupIds, retryCount = 0) {
         logger.debug('Cleaned group IDs', { cleanGroupIds });
 
         // First get current user groups to avoid removing existing groups
-        const currentGroups = await getUserGroups(userId);
+        // The PUT replaces every membership. Never merge against cached or stale groups.
+        const currentGroups = await makeApiRequest(`/admin/users/${encodeURIComponent(userId)}/groups`);
         const currentGroupIds = currentGroups.map(group => group.id);
 
         // Combine current groups with new groups (avoiding duplicates)
@@ -318,7 +314,7 @@ async function updateUserGroups(userId, groupIds, retryCount = 0) {
             body: requestBody
         });
 
-        const response = await makeApiRequest(`/users/${userId}/user-groups`, {
+        const response = await makeApiRequest(`/admin/users/${encodeURIComponent(userId)}/user-groups`, {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json'
@@ -363,7 +359,7 @@ async function updateUserGroups(userId, groupIds, retryCount = 0) {
 async function getUserDetails(userId) {
     try {
         logger.debug(`Fetching user details: ${userId}`);
-        const response = await makeApiRequest(`/users/${userId}`);
+        const response = await makeApiRequest(`/admin/users/${encodeURIComponent(userId)}`);
         return response;
     } catch (error) {
         logger.error(`Error fetching user ${userId}:`, error);
@@ -371,160 +367,49 @@ async function getUserDetails(userId) {
     }
 }
 
-/**
- * Get all accessible OIDC clients for a user based on their group membership
- * @param {string[]} userGroups - Array of group names the user belongs to
- * @returns {Promise<Array>} - Array of accessible clients with details
- */
-async function getAccessibleOIDCClients(userGroups) {
-    const thisClientId = process.env.OIDC_CLIENT_ID
-    try {
-        // Generate a cache key based on the user's groups
-        const cacheKey = hashArray(userGroups) + (thisClientId ? `_exclude_${thisClientId}` : '');
-        // Check cache first
-        if (cache.accessibleApps[cacheKey] &&
-            cache.accessibleApps[cacheKey].timestamp > Date.now() - ACCESSIBLE_APPS_CACHE_EXPIRY) {
-            logger.debug('Using cached accessible apps');
-            return cache.accessibleApps[cacheKey].data.filter(client => !client.hiddenInUi);
-        }
-        // Get all clients
-        logger.info('Fetching clients for access check');
-        const { data: clients } = await listOIDCClients();
-        // Array to store accessible clients with details
-        const accessibleClients = [];
-        logger.debug(`Processing ${clients.length} clients for access check`);
-        // For each client, get details and check if user has access
-        for (const client of clients) {
-            // Skip the excluded client ID
-            if (thisClientId && client.id === thisClientId) {
-                logger.debug(`Skipping current app client: ${client.id}`);
-                continue;
-            }
-            try {
-                const clientDetails = await getOIDCClient(client.id);
-
-                // Extract group names from allowedUserGroups
-                const allowedGroups = clientDetails.allowedUserGroups.map(group => group.name);
-
-                // Check if user has access:
-                // 1. If allowedUserGroups is empty, all users have access
-                // 2. Otherwise, check if user belongs to any of the allowed groups
-                const hasAccess = allowedGroups.length === 0 ||
-                    allowedGroups.some(group => userGroups.includes(group));
-
-                if (hasAccess) {
-                    // Extract base URL from the first callback URL
-                    const redirectUri = client.callbackURLs && client.callbackURLs.length > 0
-                        ? extractBaseUrl(client.callbackURLs[0])
-                        : '#';
-                    const enrichedMetadata = findClientMetadata(client);
-                    accessibleClients.push({
-                        id: client.id,
-                        name: client.name,
-                        hiddenInUi: !!enrichedMetadata?.hidden,
-                        description: enrichedMetadata?.description || clientDetails.description || undefined,
-                        logo: client.hasLogo ? `/api/proxy/client-logo/${client.id}` : null,
-                        redirectUri,
-                        allowedGroups,
-                        hasAccess,
-                        isPublic: allowedGroups.length === 0 // Add this flag to indicate public apps
-                    });
-                }
-            } catch (error) {
-                logger.error(`Error processing client ${client.id}:`, error);
-                // Continue with next client
-            }
-        }
-        accessibleClients.sort((a, b) => a.name.localeCompare(b.name));
-        // Cache the results
-        cache.accessibleApps[cacheKey] = {
-            data: accessibleClients,
-            timestamp: Date.now()
-        };
-        const filtered = accessibleClients.filter(client => !client.hiddenInUi);
-        logger.info(`Found accessible clients ${JSON.stringify({ count: filtered.length })}`);
-        return filtered;
-    } catch (error) {
-        logger.error('Error getting accessible OIDC clients:', error);
-        throw new Error(`Failed to get accessible OIDC clients: ${error.message}`);
-    }
+// A restricted client with no assigned groups is unavailable to everyone.
+function clientAccess(client, userGroups) {
+    const allowedGroups = (client.allowedUserGroups ?? []).map(group => group.name);
+    const isPublic = client.isGroupRestricted === false;
+    const hasAccess = !client.disabled && (isPublic || allowedGroups.some(name => userGroups.includes(name)));
+    return { allowedGroups, isPublic, hasAccess };
 }
 
-
-/**
- * Get all OIDC clients with access information for a user
- * @param {string[]} userGroups - Array of group names the user belongs to
- * @returns {Promise<Array>} - Array of all clients with access information
- */
-async function getAllOIDCClientsWithAccessInfo(userGroups) {
-    // Similar caching logic as getAccessibleOIDCClients
-    const excludeClientId = process.env.OIDC_CLIENT_ID
-    try {
-        // Generate a cache key based on the user's groups
-        const cacheKey = `all_${hashArray(userGroups)}${excludeClientId ?` _exclude_${excludeClientId}` : ''}`;
-        // Check cache first
-        if (cache.accessibleApps[cacheKey] &&
-            cache.accessibleApps[cacheKey].timestamp > Date.now() - ACCESSIBLE_APPS_CACHE_EXPIRY) {
-            logger.debug('Using cached all apps with access info');
-            return cache.accessibleApps[cacheKey].data;
+function launchUrl(client) {
+    if (client.launchURL) {
+        try {
+            const url = new URL(client.launchURL);
+            if (['https:', 'http:'].includes(url.protocol)) return url.href;
+        } catch {
+            // Fall back to the callback origin for invalid launch URLs.
         }
-        logger.info('Fetching all clients with access information');
-        const { data: clients } = await listOIDCClients();
-        const allClients = [];
-        let accessibleCount = 0;
-        logger.debug(`Processing ${clients.length} clients for access information`);
-        // For each client, get details and check if user has access
-        for (const client of clients) {
-            if (excludeClientId && client.id === excludeClientId) {
-                logger.debug(`Skipping current app client: ${client.id}`);
-                continue;
-            }
-            try {
-                const clientDetails = await getOIDCClient(client.id);
-                const allowedGroups = clientDetails.allowedUserGroups.map(group => group.name);
-
-                // Check if user has access:
-                // 1. If allowedUserGroups is empty, all users have access
-                // 2. Otherwise, check if user belongs to any of the allowed groups
-                const hasAccess = allowedGroups.length === 0 ||
-                    allowedGroups.some(group => userGroups.includes(group));
-
-                if (hasAccess) accessibleCount++;
-                // Extract base URL from the first callback URL
-                const redirectUri = client.callbackURLs && client.callbackURLs.length > 0
-                    ? extractBaseUrl(client.callbackURLs[0])
-                    : '#';
-                const enrichedMetadata = findClientMetadata(client);
-                allClients.push({
-                    id: client.id,
-                    name: client.name,
-                    description: enrichedMetadata?.description || clientDetails.description || undefined,
-                    logo: client.hasLogo ? `/api/proxy/client-logo/${client.id}` : null,
-                    redirectUri,
-                    allowedGroups,
-                    hasAccess,
-                    isPublic: allowedGroups.length === 0 // Add this flag to indicate public apps
-                });
-            } catch (error) {
-                logger.error(`Error processing client ${client.id}:`, error);
-                // Continue with next client
-            }
-        }
-        allClients.sort((a, b) => a.name.localeCompare(b.name));
-        // Cache the results
-        cache.accessibleApps[cacheKey] = {
-            data: allClients,
-            timestamp: Date.now()
-        };
-        logger.info(`Processed total clients ${JSON.stringify({
-            total: allClients.length,
-            accessible: accessibleCount
-        })}`);
-        return allClients;
-    } catch (error) {
-        logger.error('Error getting all OIDC clients with access info:', error);
-        throw new Error(`Failed to get all OIDC clients with access info: ${error.message}`);
     }
+    return extractBaseUrl(client.callbackURLs?.[0]);
+}
+
+async function getAllOIDCClientsWithAccessInfo(userGroups) {
+    // v3 supplies allowedUserGroups on the list, so individual detail requests are unnecessary.
+    const { data } = await listOIDCClients();
+    return data
+        .filter(client => client.id !== process.env.OIDC_CLIENT_ID && !client.disabled)
+        .map(client => {
+            const metadata = findClientMetadata(client);
+            return {
+                id: client.id,
+                name: client.name,
+                hiddenInUi: !!metadata?.hidden,
+                description: metadata?.description || client.description || undefined,
+                logo: client.hasLogo ? `/api/proxy/client-logo/${encodeURIComponent(client.id)}` : null,
+                redirectUri: launchUrl(client),
+                ...clientAccess(client, userGroups)
+            };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function getAccessibleOIDCClients(userGroups) {
+    const apps = await getAllOIDCClientsWithAccessInfo(userGroups);
+    return apps.filter(app => app.hasAccess && !app.hiddenInUi);
 }
 
 /**
@@ -536,11 +421,11 @@ function clearCache() {
         timestamp: null
     };
     cache.userGroups = {};
-    cache.accessibleApps = {};
     clearMetadataCache();
     logger.info('Cache cleared');
 }
 module.exports = {
+    clientAccess,
     listOIDCClients,
     getOIDCClient,
     getOIDCClientLogo,
